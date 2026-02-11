@@ -12,6 +12,8 @@ class DownloadManager {
     };
     this.channelName = "";
     this.shouldStop = false;
+    this.isPaused = false;
+    this.resumeResolve = null; // callback to resolve when resumed
   }
 
   async processQueue(shorts, channelName = "unknown") {
@@ -36,6 +38,10 @@ class DownloadManager {
 
     // Process in batches of BATCH_SIZE, waiting for real download completion
     for (let batchNum = 0; batchNum < totalBatches; batchNum++) {
+      if (this.shouldStop) break;
+
+      // Check if paused before starting next batch
+      await this.waitWhilePaused();
       if (this.shouldStop) break;
 
       const start = batchNum * BATCH_SIZE;
@@ -103,16 +109,23 @@ class DownloadManager {
           level: "info",
         });
         await this.delay(3000);
+
+        // Check pause again after delay
+        await this.waitWhilePaused();
       }
     }
 
     this.isDownloading = false;
-    this.sendToPopup({
-      type: "complete",
-      stats: this.stats,
-    });
 
-    await chrome.storage.local.set({ isRunning: false });
+    // Only send 'complete' if not stopped (stop = reset, don't show complete message)
+    if (!this.shouldStop) {
+      this.sendToPopup({
+        type: "complete",
+        stats: this.stats,
+      });
+    }
+
+    await chrome.storage.local.set({ downloadState: "idle" });
   }
 
   async downloadShortAndWait(short, index) {
@@ -407,7 +420,62 @@ class DownloadManager {
 
   stop() {
     this.shouldStop = true;
+    this.isPaused = false;
     this.isDownloading = false;
+    // If waiting in a pause, release it so the loop can exit
+    if (this.resumeResolve) {
+      this.resumeResolve();
+      this.resumeResolve = null;
+    }
+  }
+
+  pause() {
+    this.isPaused = true;
+    this.sendToPopup({
+      type: "log",
+      text: "⏸ Pause requested — will pause after current batch finishes...",
+      level: "warning",
+    });
+  }
+
+  resume() {
+    this.isPaused = false;
+    // Release the pause wait
+    if (this.resumeResolve) {
+      this.resumeResolve();
+      this.resumeResolve = null;
+    }
+    this.sendToPopup({
+      type: "log",
+      text: "▶ Resumed! Starting next batch...",
+      level: "success",
+    });
+    this.sendToPopup({
+      type: "status",
+      text: "Downloading...",
+      status: "downloading",
+    });
+  }
+
+  /**
+   * If isPaused is true, this returns a Promise that only resolves
+   * when resume() or stop() is called.
+   */
+  waitWhilePaused() {
+    if (!this.isPaused) return Promise.resolve();
+
+    this.sendToPopup({
+      type: "paused",
+    });
+    this.sendToPopup({
+      type: "status",
+      text: "Paused — click Resume to continue",
+      status: "downloading",
+    });
+
+    return new Promise((resolve) => {
+      this.resumeResolve = resolve;
+    });
   }
 
   delay(ms) {
@@ -452,6 +520,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       break;
 
+    case "pauseDownload":
+      downloadManager.pause();
+      break;
+
+    case "resumeDownload":
+      downloadManager.resume();
+      break;
+
     case "stopDownload":
       downloadManager.stop();
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -470,8 +546,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 chrome.runtime.onInstalled.addListener(() => {
   console.log("YouTube Shorts Downloader installed");
   chrome.storage.local.set({
-    isRunning: false,
+    downloadState: "idle",
     logs: [],
     stats: { total: 0, downloaded: 0, failed: 0 },
   });
+
+  // Allow side panel to open when clicking the extension icon
+  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })
+    .catch((error) => console.error('Failed to set panel behavior:', error));
 });

@@ -213,8 +213,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Auto-detect if we landed on a shorts page from popup navigation
 setTimeout(() => {
-  chrome.storage.local.get(['isRunning', 'channelUrl'], (result) => {
-    if (result.isRunning && window.location.href.includes(result.channelUrl?.split('/shorts')[0])) {
+  chrome.storage.local.get(['downloadState', 'channelUrl'], (result) => {
+    if (result.downloadState === 'running' && window.location.href.includes(result.channelUrl?.split('/shorts')[0])) {
       scanner.startScanning();
     }
   });

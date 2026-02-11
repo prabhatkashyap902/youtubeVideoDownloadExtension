@@ -4,6 +4,8 @@ class PopupController {
   constructor() {
     this.channelInput = document.getElementById("channelUrl");
     this.startBtn = document.getElementById("startBtn");
+    this.pauseBtn = document.getElementById("pauseBtn");
+    this.resumeBtn = document.getElementById("resumeBtn");
     this.stopBtn = document.getElementById("stopBtn");
     this.statusIndicator = document.getElementById("statusIndicator");
     this.statusText = document.getElementById("statusText");
@@ -17,12 +19,15 @@ class PopupController {
     this.logContent = document.getElementById("logContent");
     this.clearLogBtn = document.getElementById("clearLog");
 
-    this.isRunning = false;
+    // States: 'idle' | 'running' | 'paused'
+    this.state = "idle";
     this.init();
   }
 
   init() {
     this.startBtn.addEventListener("click", () => this.startDownload());
+    this.pauseBtn.addEventListener("click", () => this.pauseDownload());
+    this.resumeBtn.addEventListener("click", () => this.resumeDownload());
     this.stopBtn.addEventListener("click", () => this.stopDownload());
     this.clearLogBtn.addEventListener("click", () => this.clearLog());
 
@@ -37,12 +42,15 @@ class PopupController {
 
   async restoreState() {
     const state = await chrome.storage.local.get([
-      "isRunning",
+      "downloadState",
       "stats",
       "logs",
     ]);
-    if (state.isRunning) {
-      this.isRunning = true;
+    if (state.downloadState === "running") {
+      this.state = "running";
+      this.updateButtons();
+    } else if (state.downloadState === "paused") {
+      this.state = "paused";
       this.updateButtons();
     }
     if (state.stats) {
@@ -78,18 +86,17 @@ class PopupController {
       return;
     }
 
-    this.isRunning = true;
+    this.state = "running";
     this.updateButtons();
     this.setStatus("Starting...", "active");
     this.addLogEntry("Initializing download process...", "info");
 
     // Save state
-    await chrome.storage.local.set({ isRunning: true, channelUrl });
+    await chrome.storage.local.set({ downloadState: "running", channelUrl });
 
     // Convert to shorts URL
     let shortsUrl = channelUrl;
     if (!shortsUrl.includes("/shorts")) {
-      // Normalize the URL
       if (shortsUrl.endsWith("/")) {
         shortsUrl = shortsUrl.slice(0, -1);
       }
@@ -103,11 +110,9 @@ class PopupController {
     });
 
     if (tab.url.includes("youtube.com")) {
-      // Navigate current tab
       await chrome.tabs.update(tab.id, { url: shortsUrl });
       this.addLogEntry("Navigating to shorts page...", "info");
     } else {
-      // Create new tab
       await chrome.tabs.create({ url: shortsUrl });
       this.addLogEntry("Opening shorts page in new tab...", "info");
     }
@@ -121,15 +126,58 @@ class PopupController {
     }, 3000);
   }
 
-  async stopDownload() {
-    this.isRunning = false;
+  async pauseDownload() {
+    this.state = "paused";
     this.updateButtons();
-    this.setStatus("Stopped", "error");
-    this.addLogEntry("Download stopped by user", "error");
+    this.setStatus("Paused", "downloading");
+    this.addLogEntry("⏸ Download paused by user", "warning");
 
-    await chrome.storage.local.set({ isRunning: false });
+    await chrome.storage.local.set({ downloadState: "paused" });
+    chrome.runtime.sendMessage({ action: "pauseDownload" });
+  }
 
+  async resumeDownload() {
+    this.state = "running";
+    this.updateButtons();
+    this.setStatus("Resuming...", "downloading");
+    this.addLogEntry("▶ Resuming download...", "info");
+
+    await chrome.storage.local.set({ downloadState: "running" });
+    chrome.runtime.sendMessage({ action: "resumeDownload" });
+  }
+
+  async stopDownload() {
+    this.addLogEntry("⏹ Download stopped — resetting...", "error");
+
+    await chrome.storage.local.set({ downloadState: "idle" });
     chrome.runtime.sendMessage({ action: "stopDownload" });
+
+    // Full reset
+    this.resetUI();
+  }
+
+  resetUI() {
+    this.state = "idle";
+    this.updateButtons();
+    this.setStatus("Ready", "");
+
+    // Clear channel input
+    this.channelInput.value = "";
+
+    // Reset stats
+    this.shortsCount.textContent = "-";
+    this.downloadedCount.textContent = "0";
+    this.failedCount.textContent = "0";
+
+    // Reset progress
+    this.progressContainer.classList.remove("visible");
+    this.progressFill.style.width = "0%";
+    this.progressCount.textContent = "0 / 0";
+    this.progressPercent.textContent = "0%";
+
+    // Clear logs
+    this.logContent.innerHTML = "";
+    chrome.storage.local.set({ logs: [], stats: null });
   }
 
   handleMessage(message) {
@@ -149,6 +197,12 @@ class PopupController {
       case "complete":
         this.onComplete(message.stats);
         break;
+      case "paused":
+        // Background confirms pause
+        this.state = "paused";
+        this.updateButtons();
+        this.setStatus("Paused (waiting for current batch)", "downloading");
+        break;
       case "error":
         this.addLogEntry(message.text, "error");
         this.setStatus("Error occurred", "error");
@@ -165,9 +219,20 @@ class PopupController {
   }
 
   updateButtons() {
-    this.startBtn.disabled = this.isRunning;
-    this.stopBtn.disabled = !this.isRunning;
-    this.channelInput.disabled = this.isRunning;
+    // Start: visible only when idle
+    this.startBtn.style.display = this.state === "idle" ? "" : "none";
+
+    // Pause: visible only when running
+    this.pauseBtn.style.display = this.state === "running" ? "" : "none";
+
+    // Resume: visible only when paused
+    this.resumeBtn.style.display = this.state === "paused" ? "" : "none";
+
+    // Stop: enabled when running or paused
+    this.stopBtn.disabled = this.state === "idle";
+
+    // Channel input: editable only when idle
+    this.channelInput.disabled = this.state !== "idle";
   }
 
   updateProgress(current, total) {
@@ -191,14 +256,17 @@ class PopupController {
   }
 
   onComplete(stats) {
-    this.isRunning = false;
-    this.updateButtons();
-    this.setStatus("Complete!", "active");
     this.addLogEntry(
-      `✅ Downloaded ${stats.downloaded}/${stats.total} shorts`,
+      `✅ All done! Downloaded ${stats.downloaded}/${stats.total} shorts`,
       "success",
     );
-    chrome.storage.local.set({ isRunning: false });
+
+    // Auto-reset after 5 seconds so user can see the final stats briefly
+    this.setStatus("Complete! Resetting in 5s...", "active");
+    setTimeout(() => {
+      this.resetUI();
+      this.addLogEntry("Auto-reset complete. Ready for next download.", "info");
+    }, 5000);
   }
 
   addLogEntry(message, type = "info", save = true) {
