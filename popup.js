@@ -55,6 +55,12 @@ class PopupController {
     }
     if (state.stats) {
       this.updateStats(state.stats);
+      if (state.stats.total > 0) {
+        this.updateProgress(
+          (state.stats.downloaded || 0) + (state.stats.failed || 0),
+          state.stats.total,
+        );
+      }
     }
     if (state.logs) {
       state.logs.forEach((log) =>

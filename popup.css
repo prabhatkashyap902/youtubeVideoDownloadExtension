@@ -378,3 +378,12 @@ body {
   color: var(--text-muted);
   margin-right: 8px;
 }
+
+.version-tag {
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 0;
+  letter-spacing: 0.5px;
+  opacity: 0.6;
+}

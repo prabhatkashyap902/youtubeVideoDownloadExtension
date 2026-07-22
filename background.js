@@ -30,17 +30,21 @@ class DownloadManager {
     const BATCH_SIZE = 10;
     const totalBatches = Math.ceil(shorts.length / BATCH_SIZE);
 
+    await chrome.storage.local.set({
+      downloadState: "running",
+      stats: this.stats,
+    });
+
     this.sendToPopup({
       type: "status",
       text: `Starting download (${BATCH_SIZE} per batch, ${totalBatches} batches)...`,
       status: "downloading",
     });
 
-    // Process in batches of BATCH_SIZE, waiting for real download completion
+    // Process in batches of BATCH_SIZE
     for (let batchNum = 0; batchNum < totalBatches; batchNum++) {
       if (this.shouldStop) break;
 
-      // Check if paused before starting next batch
       await this.waitWhilePaused();
       if (this.shouldStop) break;
 
@@ -60,7 +64,7 @@ class DownloadManager {
         return this.downloadShortAndWait(short, globalIndex);
       });
 
-      // Wait for ALL downloads in this batch to truly complete (or fail/timeout)
+      // Wait for ALL downloads in this batch to complete (or fail/timeout)
       const results = await Promise.allSettled(batchPromises);
 
       // Count results for this batch
@@ -88,6 +92,7 @@ class DownloadManager {
         }
       });
 
+      await chrome.storage.local.set({ stats: this.stats });
       this.sendToPopup({ type: "stats", stats: this.stats });
       this.sendToPopup({
         type: "progress",
@@ -101,7 +106,7 @@ class DownloadManager {
         level: batchFailed === 0 ? "success" : "warning",
       });
 
-      // Small delay between batches to let the system breathe
+      // Delay between batches
       if (batchNum < totalBatches - 1 && !this.shouldStop) {
         this.sendToPopup({
           type: "log",
@@ -110,18 +115,21 @@ class DownloadManager {
         });
         await this.delay(3000);
 
-        // Check pause again after delay
         await this.waitWhilePaused();
       }
     }
 
     this.isDownloading = false;
 
-    // Only send 'complete' if not stopped (stop = reset, don't show complete message)
     if (!this.shouldStop) {
       this.sendToPopup({
         type: "complete",
         stats: this.stats,
+      });
+      this.sendToPopup({
+        type: "status",
+        text: `Complete: ${this.stats.downloaded} downloaded, ${this.stats.failed} failed`,
+        status: "active",
       });
     }
 
@@ -135,11 +143,10 @@ class DownloadManager {
       throw new Error("Could not get download URL");
     }
 
-    // Filename based on specific index, not download order
     const number = String(index + 1).padStart(3, "0");
     const filename = `youtube_download/video_${number}.mp4`;
 
-    // Step 1: Start the download
+    // Step 1: Start Chrome download
     const downloadId = await new Promise((resolve, reject) => {
       chrome.downloads.download(
         {
@@ -160,57 +167,25 @@ class DownloadManager {
       );
     });
 
-    // Step 2: Wait for the download to truly complete (or fail)
-    await this.waitForDownloadComplete(downloadId, 120000); // 120s timeout per download
+    // Step 2: Wait for Chrome to report download as complete
+    await this.waitForDownloadComplete(downloadId, 60000);
   }
 
   /**
-   * Wait for a Chrome download to truly finish (state === 'complete')
-   * Uses chrome.downloads.onChanged to listen for state changes.
-   * Times out after the specified duration to prevent hanging forever.
+   * Wait for Chrome download state to become 'complete'.
+   * Uses both chrome.downloads.onChanged event listener AND 1-second active polling
+   * to guarantee immediate completion detection without hanging.
    */
-  waitForDownloadComplete(downloadId, timeoutMs = 120000) {
+  waitForDownloadComplete(downloadId, timeoutMs = 60000) {
     return new Promise((resolve, reject) => {
       let settled = false;
 
-      const onChanged = (delta) => {
-        if (delta.id !== downloadId) return;
-
-        if (delta.state) {
-          if (delta.state.current === "complete") {
-            cleanup();
-            resolve();
-          } else if (delta.state.current === "interrupted") {
-            cleanup();
-            reject(
-              new Error(
-                `Download interrupted: ${delta.error?.current || "unknown reason"}`,
-              ),
-            );
-          }
-        }
-      };
-
-      const cleanup = () => {
+      const checkState = () => {
         if (settled) return;
-        settled = true;
-        chrome.downloads.onChanged.removeListener(onChanged);
-        clearTimeout(timer);
-      };
-
-      const timer = setTimeout(() => {
-        cleanup();
-        // Cancel the stuck download
-        chrome.downloads.cancel(downloadId, () => {});
-        reject(new Error("Download timed out (120s)"));
-      }, timeoutMs);
-
-      chrome.downloads.onChanged.addListener(onChanged);
-
-      // Also check if the download already completed (race condition guard)
-      chrome.downloads.search({ id: downloadId }, (results) => {
-        if (results && results.length > 0) {
+        chrome.downloads.search({ id: downloadId }, (results) => {
+          if (settled || !results || results.length === 0) return;
           const item = results[0];
+
           if (item.state === "complete") {
             cleanup();
             resolve();
@@ -221,54 +196,139 @@ class DownloadManager {
                 `Download interrupted: ${item.error || "unknown reason"}`,
               ),
             );
+          } else if (item.paused) {
+            chrome.downloads.resume(downloadId);
           }
-        }
-      });
+        });
+      };
+
+      const onChanged = (delta) => {
+        if (delta.id !== downloadId) return;
+        checkState();
+      };
+
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        chrome.downloads.onChanged.removeListener(onChanged);
+        clearInterval(pollInterval);
+        clearTimeout(timer);
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        chrome.downloads.cancel(downloadId, () => {});
+        reject(new Error("Download timed out (60s)"));
+      }, timeoutMs);
+
+      const pollInterval = setInterval(checkState, 1000);
+      chrome.downloads.onChanged.addListener(onChanged);
+
+      // Initial check
+      checkState();
     });
   }
 
   async getDownloadUrl(videoUrl) {
-    // Strategy: Loader.to (Primary - High Quality) -> Piped (Fallback)
-
-    // Attempt 1: Loader.to API (Async conversion service - very reliable)
+    // Strategy 1: Loader.to API (Primary - Native 1080p HD)
     try {
       this.sendToPopup({
         type: "log",
-        text: "Using Loader.to (1080p/4K)...",
+        text: "Using Loader.to (1080p HD)...",
         level: "info",
       });
-      // Requesting '4k' ensures we get the highest possible resolution available (1080p, 2k, 4k)
-      // Loader.to will automaticaly provide the best source if 4k is not available.
-      const url = await this.tryLoaderTo(videoUrl, "4k");
+      const url = await this.tryLoaderTo(videoUrl, "1080");
       if (url) return url;
     } catch (error) {
-      console.warn("Loader.to failed:", error);
+      console.warn("Loader.to HD failed:", error.message);
     }
 
-    // Attempt 2: Piped API Fallback (Standard Quality)
+    // Strategy 2: Cobalt API (1080p HD Fallback)
+    try {
+      return await this.tryCobalt(videoUrl);
+    } catch (e) {
+      // Fall through
+    }
+
+    // Strategy 3: Piped & Invidious Fallback Streams
     try {
       this.sendToPopup({
         type: "log",
-        text: "Loader.to failed, trying fallback...",
+        text: "Trying Piped/Invidious fallback...",
         level: "warning",
       });
       return await this.getFallbackDownloadUrl(videoUrl);
     } catch (error) {
       console.error("All services failed:", error);
-      throw new Error("All download services failed");
+      throw new Error("All download services failed for this video");
     }
   }
 
-  async tryLoaderTo(videoUrl, format = "1080") {
-    // 1. Start Conversion
-    const videoId = videoUrl.match(/\/shorts\/([\w-]+)/)[1];
+  async tryCobalt(videoUrl) {
+    const match = videoUrl.match(/\/shorts\/([\w-]+)/);
+    if (!match) throw new Error("Invalid Shorts URL");
+    const videoId = match[1];
     const cleanUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
-    // Note: '4k' parameter requests up to 4k/8k.
-    // If video is only 1080p, it usually returns 1080p.
+    const instances = [
+      "https://api.cobalt.tools",
+      "https://coapi.kelig.me",
+      "https://cobalt.june07.com",
+      "https://cobalt.adryd.com"
+    ];
+
+    for (const instance of instances) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(`${instance}/`, {
+          method: "POST",
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            url: cleanUrl,
+            videoQuality: "1080",
+            vQuality: "1080"
+          }),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.url && (data.status === "redirect" || data.status === "stream" || data.status === "picker")) {
+            this.sendToPopup({
+              type: "log",
+              text: "Got download link from Cobalt API (1080p HD) ✓",
+              level: "success",
+            });
+            return data.url;
+          }
+        }
+      } catch (e) {
+        clearTimeout(timer);
+      }
+    }
+    throw new Error("Cobalt API unavailable");
+  }
+
+  async tryLoaderTo(videoUrl, format = "1080") {
+    const videoId = videoUrl.match(/\/shorts\/([\w-]+)/)[1];
+    const cleanUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const startUrl = `https://loader.to/ajax/download.php?format=${format}&url=${encodeURIComponent(cleanUrl)}`;
 
-    const startRes = await fetch(startUrl);
+    const controller = new AbortController();
+    const startTimer = setTimeout(() => controller.abort(), 10000);
+    let startRes;
+    try {
+      startRes = await fetch(startUrl, { signal: controller.signal });
+      clearTimeout(startTimer);
+    } catch (e) {
+      clearTimeout(startTimer);
+      throw new Error("Loader.to start request failed");
+    }
+
     if (!startRes.ok) throw new Error("Loader.to start failed");
 
     const startData = await startRes.json();
@@ -276,28 +336,49 @@ class DownloadManager {
       throw new Error("Loader.to invalid response");
 
     const jobId = startData.id;
-
-    // 2. Poll for Status
     let attempts = 0;
-    while (attempts < 60) {
-      // Increased timeout for high-res conversion (60s)
-      await this.delay(1000);
+    let lastProgressText = "";
+
+    while (attempts < 40) {
+      await this.delay(1500);
 
       const progressUrl = `https://loader.to/ajax/progress.php?id=${jobId}`;
-      const progressRes = await fetch(progressUrl);
+      const progController = new AbortController();
+      const progTimer = setTimeout(() => progController.abort(), 8000);
 
-      if (progressRes.ok) {
-        const progressData = await progressRes.json();
+      try {
+        const progressRes = await fetch(progressUrl, { signal: progController.signal });
+        clearTimeout(progTimer);
 
-        if (progressData.success === 1) {
-          return progressData.download_url;
+        if (progressRes.ok) {
+          const progressData = await progressRes.json();
+
+          if (progressData.download_url) {
+            return progressData.download_url;
+          }
+
+          if (progressData.text === "Error" || progressData.text === "failed" || progressData.error) {
+            throw new Error(`Loader.to conversion error: ${progressData.text || progressData.error}`);
+          }
+
+          let pct = progressData.progress || 0;
+          if (pct > 100) pct = Math.round(pct / 10);
+          const progMsg = `Loader.to: ${progressData.text || "Converting"} (${pct}%)`;
+
+          if (progMsg !== lastProgressText) {
+            lastProgressText = progMsg;
+            this.sendToPopup({
+              type: "log",
+              text: progMsg,
+              level: "info",
+            });
+          }
         }
-
-        this.sendToPopup({
-          type: "log",
-          text: `Processing: ${progressData.progress || 0}%`,
-          level: "info",
-        });
+      } catch (fetchErr) {
+        clearTimeout(progTimer);
+        if (fetchErr.message && fetchErr.message.includes("conversion error")) {
+          throw fetchErr;
+        }
       }
 
       attempts++;
